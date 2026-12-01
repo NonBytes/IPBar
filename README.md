@@ -117,7 +117,7 @@ Link-local IPv6 (`fe80::…`) and loopback are filtered out as noise.
 IPBar.xcodeproj          Xcode app project (App target → IPBar.app)
 Package.swift            SwiftPM manifest (same sources, for CLI builds)
 Sources/IPBar/Core.swift Models, getifaddrs scanner, public-IP service, view model
-Sources/IPBar/App.swift  @main entry, MenuBarExtra, SwiftUI views
+Sources/IPBar/App.swift  @main entry, menu bar panel (custom NSStatusItem/NSPanel), SwiftUI views
 Info.plist               Bundle metadata (LSUIElement = menu-bar-only)
 build.sh                 SwiftPM compile + assemble + sign IPBar.app
 Tools/make_icon.swift    Renders IPBar.iconset (the "IP" location-pin icon)

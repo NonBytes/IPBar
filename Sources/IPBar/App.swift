@@ -9,7 +9,6 @@ import UniformTypeIdentifiers
 @main
 struct IPBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var model = IPModel()
 
     init() {
         DefaultsKey.registerDefaults()
@@ -22,47 +21,21 @@ struct IPBarApp: App {
         if args.contains("--lan")    { DumpMode.runLan(deep: args.contains("--deep")) }
     }
 
+    // The menu-bar popover itself is NOT a Scene here — see
+    // MenuBarPanelController's doc comment for why. Settings is a regular
+    // SwiftUI Settings scene (unaffected by that bug) and stays as-is.
     var body: some Scene {
-        MenuBarExtra {
-            ContentView()
-                .environmentObject(model)
-        } label: {
-            MenuBarLabel(model: model)
-        }
-        .menuBarExtraStyle(.window)
-
         Settings {
             SettingsView()
         }
-
-        Window("Route Table", id: "ip-routes") {
-            RoutesWindow()
-        }
-        .defaultSize(width: 580, height: 420)
-
-        Window("Open Ports", id: "ip-ports") {
-            PortsWindow()
-        }
-        .defaultSize(width: 640, height: 460)
-
-        Window("Hosts File", id: "ip-hosts") {
-            HostsWindow()
-        }
-        .defaultSize(width: 600, height: 500)
-
-        Window("Network Diagnostics", id: "ip-diag") {
-            DiagnosticsWindow()
-        }
-        .defaultSize(width: 520, height: 440)
-
-        Window("LAN Devices", id: "ip-lan") {
-            LanWindow()
-        }
-        .defaultSize(width: 560, height: 460)
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = IPModel()
+    private var menuBarController: MenuBarPanelController?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         UNUserNotificationCenter.current()
@@ -71,6 +44,186 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if UserDefaults.standard.bool(forKey: DefaultsKey.showWiFiDetails) {
             LocationAuth.shared.requestIfNeeded()
         }
+        menuBarController = MenuBarPanelController(model: model)
+    }
+}
+
+// MARK: - Custom menu bar panel (replaces MenuBarExtra + .window style)
+
+/// SwiftUI's `MenuBarExtra(.window)` backs its popover with a private NSPanel
+/// whose background/vibrancy layer doesn't reliably resize in sync with
+/// dynamic SwiftUI content height (interfaces appearing/disappearing, the
+/// DNS disclosure, bandwidth lines) — leaving a stale, larger "ghost" outline
+/// visible behind the panel. That's private AppKit/SwiftUI plumbing we can't
+/// fix from the outside (tried `.fixedSize` and manual `invalidateShadow()`;
+/// neither reaches the actual stale layer), so the popover is built directly
+/// on `NSStatusItem` + `NSPanel` here instead, where sizing and redraw are
+/// entirely ours to control.
+@MainActor
+final class MenuBarPanelController: NSObject, NSWindowDelegate {
+    private let model: IPModel
+    private var statusItem: NSStatusItem!
+    private var panel: NSPanel?
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
+
+    init(model: IPModel) {
+        self.model = model
+        super.init()
+        setupStatusItem()
+    }
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            let hosting = NSHostingView(rootView: MenuBarLabel(model: model))
+            hosting.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(hosting)
+            NSLayoutConstraint.activate([
+                hosting.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: button.trailingAnchor),
+                hosting.topAnchor.constraint(equalTo: button.topAnchor),
+                hosting.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+            ])
+            let fitting = hosting.fittingSize
+            button.frame = NSRect(origin: .zero, size: fitting)
+            item.length = fitting.width
+            button.target = self
+            button.action = #selector(togglePanel)
+        }
+        statusItem = item
+    }
+
+    @objc private func togglePanel() {
+        if let panel, panel.isVisible {
+            closePanel()
+        } else {
+            showPanel()
+        }
+    }
+
+    private func showPanel() {
+        guard let button = statusItem.button, let buttonWindow = button.window else { return }
+
+        let hosting = NSHostingController(rootView: ContentView().environmentObject(model))
+        hosting.sizingOptions = [.preferredContentSize]
+
+        let newPanel = NonActivatingPanel(contentViewController: hosting)
+        newPanel.isOpaque = false
+        newPanel.backgroundColor = .clear
+        newPanel.hasShadow = true
+        newPanel.level = .popUpMenu
+        newPanel.isMovable = false
+        newPanel.hidesOnDeactivate = false
+        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        newPanel.delegate = self
+
+        // Measure the SwiftUI content directly, then position the panel
+        // below the status item — centered on it, clamped so it never runs
+        // off the edge of the screen.
+        let size = hosting.sizeThatFits(in: CGSize(width: 420, height: 10_000))
+        newPanel.setContentSize(size)
+
+        let buttonFrameOnScreen = buttonWindow.convertToScreen(button.frame)
+        var origin = CGPoint(
+            x: buttonFrameOnScreen.midX - size.width / 2,
+            y: buttonFrameOnScreen.minY - size.height - 4
+        )
+        if let screenFrame = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame {
+            origin.x = min(max(origin.x, screenFrame.minX + 8), screenFrame.maxX - size.width - 8)
+        }
+        newPanel.setFrameOrigin(origin)
+
+        panel = newPanel
+        newPanel.makeKeyAndOrderFront(nil)
+        installClickOutsideMonitors()
+    }
+
+    private func closePanel() {
+        panel?.orderOut(nil)
+        panel = nil
+        removeClickOutsideMonitors()
+    }
+
+    /// Dismiss on a click anywhere else — another app (global monitor) or
+    /// another window of our own (local monitor). The status item's own
+    /// click is handled by its action (toggle), so it's excluded here.
+    private func installClickOutsideMonitors() {
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.closePanel()
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let panel = self.panel else { return event }
+            if event.window === panel { return event }
+            if event.window === self.statusItem.button?.window { return event }
+            self.closePanel()
+            return event
+        }
+    }
+
+    private func removeClickOutsideMonitors() {
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel else { return }
+        panel = nil
+        removeClickOutsideMonitors()
+    }
+}
+
+/// A borderless panel that can still become key (so buttons/clicks inside it
+/// work normally) without activating the whole app or stealing focus from
+/// whatever app was frontmost — the standard recipe for a status-bar popover.
+private final class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    convenience init(contentViewController: NSViewController) {
+        self.init(contentViewController: contentViewController, styleMask: [.nonactivatingPanel, .borderless])
+    }
+
+    private init(contentViewController: NSViewController, styleMask: NSWindow.StyleMask) {
+        super.init(contentRect: .zero, styleMask: styleMask, backing: .buffered, defer: false)
+        self.contentViewController = contentViewController
+    }
+}
+
+// MARK: - Auxiliary windows (Route Table / Open Ports / Hosts / Diagnostics / LAN)
+
+/// Replaces SwiftUI's `Window(id:)` scenes + `openWindow(id:)` — those rely
+/// on the `@Environment(\.openWindow)` action, which is only populated for
+/// views inside the normal Scene graph. ContentView is now hosted manually
+/// (see MenuBarPanelController), so it's outside that graph and needs a
+/// plain AppKit way to open these windows instead.
+@MainActor
+final class AuxWindowManager: NSObject, NSWindowDelegate {
+    static let shared = AuxWindowManager()
+    private var windows: [String: NSWindow] = [:]
+
+    func show<Content: View>(id: String, title: String, size: NSSize, @ViewBuilder content: () -> Content) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = windows[id] {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let hosting = NSHostingController(rootView: content())
+        let window = NSWindow(contentViewController: hosting)
+        window.title = title
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(size)
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        windows[id] = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let id = windows.first(where: { $0.value === window })?.key else { return }
+        windows.removeValue(forKey: id)
     }
 }
 
@@ -159,8 +312,6 @@ private func drawIPPin(in ctx: CGContext, rect: CGRect, filled: Bool) {
 
 struct ContentView: View {
     @EnvironmentObject var model: IPModel
-    @Environment(\.openSettings) private var openSettings
-    @Environment(\.openWindow) private var openWindow
     @AppStorage(DefaultsKey.showLoopback) private var showLoopback = false
     @AppStorage(DefaultsKey.enablePublicIP) private var enablePublicIP = true
 
@@ -190,13 +341,19 @@ struct ContentView: View {
             }
         }
         .frame(width: 420)
-        // MenuBarExtra's .window style backs the popover with an NSPanel that
-        // doesn't always resize its own shadow/frame in sync with dynamic
-        // SwiftUI content height (interfaces appearing/disappearing, DNS
-        // disclosure, etc.) — without this, a stale, larger "ghost" outline
-        // from the previous size can linger behind the panel.
+        // Keeps the measured height exactly matching content, so
+        // MenuBarPanelController's sizeThatFits() call gets an accurate
+        // answer for every resize (interfaces appearing/disappearing, DNS
+        // disclosure, etc.).
         .fixedSize(horizontal: false, vertical: true)
         .animation(.easeInOut(duration: 0.2), value: toast)
+        // The panel itself is transparent (MenuBarPanelController sets
+        // isOpaque = false / backgroundColor = .clear) so corners can be
+        // properly rounded — this material + clip IS the panel's visible
+        // background, not just a decoration on top of one.
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(WindowShadowFixer())
     }
 
     private var mainView: some View {
@@ -264,21 +421,31 @@ struct ContentView: View {
                 .help("Refresh")
             Button { screen = .history } label: { Image(systemName: "clock.arrow.circlepath") }
                 .help("History")
-            Button { NSApp.activate(ignoringOtherApps: true); openWindow(id: "ip-routes") } label: {
-                Image(systemName: "arrow.triangle.branch")
-            }.help("Route Table")
-            Button { NSApp.activate(ignoringOtherApps: true); openWindow(id: "ip-ports") } label: {
-                Image(systemName: "powerplug")
-            }.help("Open Ports")
-            Button { NSApp.activate(ignoringOtherApps: true); openWindow(id: "ip-hosts") } label: {
-                Image(systemName: "doc.text")
-            }.help("Hosts File")
-            Button { NSApp.activate(ignoringOtherApps: true); openWindow(id: "ip-diag") } label: {
-                Image(systemName: "waveform.path.ecg")
-            }.help("Network Diagnostics")
-            Button { NSApp.activate(ignoringOtherApps: true); openWindow(id: "ip-lan") } label: {
-                Image(systemName: "rectangle.connected.to.line.below")
-            }.help("LAN Devices")
+            Button {
+                AuxWindowManager.shared.show(id: "ip-routes", title: "Route Table",
+                                             size: NSSize(width: 580, height: 420)) { RoutesWindow() }
+            } label: { Image(systemName: "arrow.triangle.branch") }
+                .help("Route Table")
+            Button {
+                AuxWindowManager.shared.show(id: "ip-ports", title: "Open Ports",
+                                             size: NSSize(width: 640, height: 460)) { PortsWindow() }
+            } label: { Image(systemName: "powerplug") }
+                .help("Open Ports")
+            Button {
+                AuxWindowManager.shared.show(id: "ip-hosts", title: "Hosts File",
+                                             size: NSSize(width: 600, height: 500)) { HostsWindow() }
+            } label: { Image(systemName: "doc.text") }
+                .help("Hosts File")
+            Button {
+                AuxWindowManager.shared.show(id: "ip-diag", title: "Network Diagnostics",
+                                             size: NSSize(width: 520, height: 440)) { DiagnosticsWindow() }
+            } label: { Image(systemName: "waveform.path.ecg") }
+                .help("Network Diagnostics")
+            Button {
+                AuxWindowManager.shared.show(id: "ip-lan", title: "LAN Devices",
+                                             size: NSSize(width: 560, height: 460)) { LanWindow() }
+            } label: { Image(systemName: "rectangle.connected.to.line.below") }
+                .help("LAN Devices")
             Button {
                 Clipboard.copy(model.summaryText()); showToast("Copied all addresses")
             } label: { Image(systemName: "doc.on.doc") }
@@ -288,7 +455,11 @@ struct ContentView: View {
             } label: { Image(systemName: "doc.text.magnifyingglass") }
                 .help("Copy full report (every field, for support tickets)")
             Button {
-                NSApp.activate(ignoringOtherApps: true); openSettings()
+                // No SwiftUI Environment(\.openSettings) outside the Scene
+                // graph (see MenuBarPanelController) — this is the standard
+                // AppKit equivalent, works from anywhere in the app.
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             } label: { Image(systemName: "gearshape") }
                 .help("Settings")
             Spacer()
@@ -312,6 +483,42 @@ struct ContentView: View {
             if Task.isCancelled { return }
             await MainActor.run { toast = nil }
         }
+    }
+}
+
+/// Finds the NSPanel backing the MenuBarExtra popover and forces it to
+/// redraw its shadow on every resize. SwiftUI's `.fixedSize` keeps the
+/// *layout* in sync with content height, but AppKit can still hang onto a
+/// stale cached shadow bitmap from a previous (larger) size, which shows up
+/// as a ghost outline behind the panel. `invalidateShadow()` clears that.
+private struct WindowShadowFixer: NSViewRepresentable {
+    final class Coordinator {
+        var observer: NSObjectProtocol?
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { attach(to: view.window, coordinator: context.coordinator) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if context.coordinator.observer == nil {
+            DispatchQueue.main.async { attach(to: nsView.window, coordinator: context.coordinator) }
+        }
+    }
+
+    private func attach(to window: NSWindow?, coordinator: Coordinator) {
+        guard let window, coordinator.observer == nil else { return }
+        coordinator.observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification, object: window, queue: .main
+        ) { _ in
+            Task { @MainActor in window.invalidateShadow() }
+        }
+        window.invalidateShadow()
     }
 }
 
