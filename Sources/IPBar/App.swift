@@ -6,11 +6,17 @@ import ServiceManagement
 import UserNotifications
 import UniformTypeIdentifiers
 
+// No SwiftUI `App`/Scene here at all — with the menu-bar popover and every
+// auxiliary window (including Settings) built by hand on NSStatusItem/NSPanel
+// (see MenuBarPanelController, AuxWindowManager), a SwiftUI Scene would add
+// nothing we use. It actively got in the way once: with `Settings` left as
+// the app's only declared Scene, AppKit's launch-time "open something"
+// behavior opened it automatically, with no supported way to suppress that
+// from inside the Scene model. A plain NSApplication entry point has no such
+// behavior to fight.
 @main
-struct IPBarApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    init() {
+enum IPBarMain {
+    static func main() {
         DefaultsKey.registerDefaults()
         let args = CommandLine.arguments
         if args.contains("--version") { print(AppVersion.diagnosticString); exit(0) }
@@ -19,15 +25,11 @@ struct IPBarApp: App {
         if args.contains("--ports")  { DumpMode.runSystem { await SystemInfo.openPorts() } }
         if args.contains("--diag")   { DumpMode.runDiag() }
         if args.contains("--lan")    { DumpMode.runLan(deep: args.contains("--deep")) }
-    }
 
-    // The menu-bar popover itself is NOT a Scene here — see
-    // MenuBarPanelController's doc comment for why. Settings is a regular
-    // SwiftUI Settings scene (unaffected by that bug) and stays as-is.
-    var body: some Scene {
-        Settings {
-            SettingsView()
-        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
     }
 }
 
@@ -455,11 +457,14 @@ struct ContentView: View {
             } label: { Image(systemName: "doc.text.magnifyingglass") }
                 .help("Copy full report (every field, for support tickets)")
             Button {
-                // No SwiftUI Environment(\.openSettings) outside the Scene
-                // graph (see MenuBarPanelController) — this is the standard
-                // AppKit equivalent, works from anywhere in the app.
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                // The showSettingsWindow: selector (the usual AppKit
+                // equivalent of openSettings()) relies on menu/responder
+                // wiring that an .accessory-policy app with no visible main
+                // menu doesn't reliably have — it silently did nothing here.
+                // AuxWindowManager (same path as Routes/Ports/etc.) sidesteps
+                // that entirely.
+                AuxWindowManager.shared.show(id: "settings", title: "Settings",
+                                             size: NSSize(width: 420, height: 460)) { SettingsView() }
             } label: { Image(systemName: "gearshape") }
                 .help("Settings")
             Spacer()
